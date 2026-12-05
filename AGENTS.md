@@ -22,3 +22,7 @@ any leftover driver by its process group, and delete the test profile afterwards
   it through `/bin/sh -c '"$@" & wait $!'` so the driver outlives the MCP server.
 - A WebDriver click or key press that opens a native dialog hangs Ladybird's driver;
   keep input commands wrapped in `Browser.guarded`.
+- In a real window, a WebDriver screenshot of a tab that is in the background never
+  answers, and the session then hangs. `browser_screenshot` calls
+  `Browser.bring_to_front` first, and `browser_click` follows tabs it opens. Test this
+  with a headed browser: headless mode has no background tabs and doesn't show it.

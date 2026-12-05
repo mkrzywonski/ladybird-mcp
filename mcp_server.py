@@ -503,6 +503,14 @@ class Browser:
                          "(after checking with the person if it deletes, sends or buys anything).")
         return (" " + " ".join(notes)) if notes else ""
 
+    def bring_to_front(self) -> None:
+        """Shows WebDriver's current tab. In a real window Ladybird 2026.49.1 never
+        answers a screenshot of a tab that is in the background (e.g. after the
+        person or a target=_blank link opened another tab), and every later
+        command then hangs; switching to the tab first brings it to the front."""
+        current = self.cmd("GET", "/window")
+        self.cmd("POST", "/window", {"handle": current})
+
     # Element targets
     def element(self, args: Dict[str, Any]) -> str:
         if args.get("ref") is not None:
@@ -611,9 +619,19 @@ def tool_click(b: Browser, args: Dict[str, Any]) -> Dict[str, Any]:
             b.execute("arguments[0].click();", [{ELEMENT_KEY: el}])
             fallback = f" (WebDriver click failed: {str(exc).split('.')[0]}; used a JavaScript click instead)"
 
+    before = set(b.cmd("GET", "/window/handles"))
     dialogs = b.guarded(click, bool(args.get("accept_dialogs")), args.get("prompt_text"))
     time.sleep(0.3)
-    return _text(f"Clicked{fallback}.{dialogs} Now at: {_page_line(b)}")
+    # A link with target=_blank opens a new tab in front, while WebDriver stays on
+    # the old one. Follow it, as the person would see it, and so that a screenshot
+    # never targets the tab left behind (see Browser.bring_to_front).
+    new_tabs = [h for h in b.cmd("GET", "/window/handles") if h not in before]
+    followed = ""
+    if new_tabs:
+        b.cmd("POST", "/window", {"handle": new_tabs[-1]})
+        b.refs = {}
+        followed = " It opened a new tab; now working in that tab (browser_tabs to go back)."
+    return _text(f"Clicked{fallback}.{dialogs}{followed} Now at: {_page_line(b)}")
 
 
 def tool_type(b: Browser, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -687,6 +705,7 @@ def tool_read_text(b: Browser, args: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def tool_screenshot(b: Browser, args: Dict[str, Any]) -> Dict[str, Any]:
+    b.bring_to_front()
     if args.get("ref") is not None or args.get("selector"):
         data = b.cmd("GET", f"/element/{b.element(args)}/screenshot", timeout=60)
     else:
@@ -795,7 +814,8 @@ TOOLS = [
      {**TARGET_PROPS, "direction": {"type": "string", "enum": ["up", "down", "top", "bottom"]}}, []),
     ("browser_read_text", tool_read_text, "Read the visible text of the page or of one element.",
      {**TARGET_PROPS, "max_chars": {"type": "integer", "description": "Default 20000."}}, []),
-    ("browser_screenshot", tool_screenshot, "Screenshot of the page area (or of one element).",
+    ("browser_screenshot", tool_screenshot, "Screenshot of the page area (or of one element). Brings "
+     "the tab you are working in to the front first, if the person was looking at another one.",
      TARGET_PROPS, []),
     ("browser_wait_for", tool_wait_for,
      "Wait until text appears on the page and/or a CSS selector matches.",
