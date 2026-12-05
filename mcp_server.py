@@ -170,6 +170,39 @@ return {
 
 READ_TEXT_JS = "const el = arguments[0] || document.body; return el ? (el.innerText || el.textContent || '') : '';"
 
+# Recognizes pages that block or challenge automated browsers: bot walls, Cloudflare
+# and similar interstitials, and captchas. Phrases are only matched on short pages,
+# so an article that merely mentions "captcha" is not taken for a block page.
+BLOCK_CHECK_JS = r"""
+const text = (document.body ? (document.body.innerText || '') : '').slice(0, 6000);
+const title = document.title || '';
+const short = text.length < 3000;
+const hay = (title + '\n' + (short ? text : '')).toLowerCase();
+const phrases = [
+  ['interstitial', /just a moment\.\.\.|checking your browser|checking if the site connection is secure|verifying you are human\. this may take|please wait while we verify/],
+  ['blocked', /access (is )?(temporarily )?(restricted|denied)|unusual (traffic|activity) from your (computer|device|network)|you have been blocked|sorry, you have been blocked|request (was )?blocked|attention required!? \| cloudflare|pardon our interruption|automated (bot )?(access|activity|queries)|are you a robot|not a robot|bot detection|error 1020|access to this page has been denied/],
+  ['challenge', /verify (that )?you are (a )?human|press (&|and) hold|complete the security check|solve the (captcha|puzzle)|confirm you are human/],
+];
+for (const [kind, re] of phrases) {
+  const m = hay.match(re);
+  if (m) return { kind, evidence: m[0] };
+}
+const widgets = [
+  ['iframe[src*="challenges.cloudflare.com"], #challenge-form, #cf-challenge-running, .cf-turnstile', 'Cloudflare challenge'],
+  ['iframe[src*="hcaptcha.com"], .h-captcha', 'hCaptcha'],
+  ['iframe[src*="recaptcha"], .g-recaptcha', 'reCAPTCHA'],
+  ['#px-captcha, iframe[src*="captcha-delivery.com"]', 'PerimeterX/DataDome captcha'],
+];
+for (const [sel, name] of widgets) {
+  const el = document.querySelector(sel);
+  if (el) {
+    const r = el.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) return { kind: short ? 'challenge' : 'captcha', evidence: name };
+  }
+}
+return null;
+"""
+
 WAIT_JS = r"""
 const text = arguments[0], selector = arguments[1];
 if (selector) { try { if (!document.querySelector(selector)) return false; } catch (e) { return 'bad selector: ' + e.message; } }
@@ -503,6 +536,66 @@ class Browser:
                          "(after checking with the person if it deletes, sends or buys anything).")
         return (" " + " ".join(notes)) if notes else ""
 
+    # Pacing and block handling. Shared through the state file, so a block that one
+    # agent hit also stops the others from hammering the same site.
+    MIN_NAV_GAP = 2.0          # seconds between page loads started by agents
+    BLOCK_MEMORY = 15 * 60     # seconds a site stays marked as blocking us
+
+    def pace(self) -> None:
+        last = self._read_state().get("last_nav", 0)
+        wait = last + self.MIN_NAV_GAP - time.time()
+        if 0 < wait <= self.MIN_NAV_GAP:
+            time.sleep(wait)
+        self._write_state(last_nav=time.time())
+
+    @staticmethod
+    def _host(url: str) -> str:
+        return (urllib.parse.urlparse(url).hostname or "").lower()
+
+    def refuse_if_blocked(self, url: str, force: bool) -> None:
+        host = self._host(url)
+        since = self._read_state().get("blocked", {}).get(host)
+        if since and time.time() - since < self.BLOCK_MEMORY and not force:
+            mins = int((time.time() - since) // 60)
+            raise ToolError(f"{host} blocked this browser {mins} min ago; loading it again would likely "
+                            "extend the block. Ask the person to open it and pass the check in the window "
+                            "(then call again with force: true), or get the content another way, such as "
+                            "a plain web fetch or another source.")
+
+    def check_block(self) -> str:
+        """Looks for a block or challenge page in the current tab; returns a note."""
+        try:
+            found = self.execute(BLOCK_CHECK_JS)
+            # Interstitials ("Just a moment...") often pass by themselves.
+            deadline = time.time() + 10
+            while found and found.get("kind") == "interstitial" and time.time() < deadline:
+                time.sleep(1)
+                found = self.execute(BLOCK_CHECK_JS)
+            url = self.cmd("GET", "/url")
+        except ToolError:
+            return ""
+        host = self._host(url)
+        blocked = dict(self._read_state().get("blocked", {}))
+        if not found:
+            if host in blocked:
+                del blocked[host]  # the person got through, or the block lapsed
+                self._write_state(blocked=blocked)
+            return ""
+        kind, evidence = found.get("kind"), found.get("evidence")
+        if kind == "captcha":
+            return (f"\nNote: the page contains a captcha ({evidence}). If you need to get past it, "
+                    "ask the person to solve it in the window; don't try to solve it yourself.")
+        if host:
+            blocked[host] = time.time()
+            self._write_state(blocked=blocked)
+        what = {"interstitial": "is stuck on a browser check",
+                "challenge": "is asking for a human check",
+                "blocked": "has blocked this browser"}.get(kind, "has blocked this browser")
+        return (f"\nWARNING: {host or 'this site'} {what} (matched: {evidence!r}). Don't reload or retry; "
+                "that tends to extend the block. Options: ask the person to pass the check in the window "
+                "(their session cookies are kept in the profile), or for read-only tasks get the "
+                "content another way, such as a plain web fetch or another source covering the same thing.")
+
     def bring_to_front(self) -> None:
         """Shows WebDriver's current tab. In a real window Ladybird 2026.49.1 never
         answers a screenshot of a tab that is in the background (e.g. after the
@@ -567,11 +660,11 @@ def tool_open(b: Browser, args: Dict[str, Any]) -> Dict[str, Any]:
         except ToolError:
             was_open = False
     b.session()
+    page = f"Page: {_page_line(b)}"
     if args.get("url"):
-        tool_navigate(b, {"url": args["url"]})
+        page = tool_navigate(b, {"url": args["url"], "force": args.get("force")})["content"][0]["text"]
     state = "Reusing the shared browser window" if was_open else "Opened a shared browser window"
-    return _text(f"{state} (profile '{b.profile}'). The person can see and use it too.\n"
-                 f"Page: {_page_line(b)}")
+    return _text(f"{state} (profile '{b.profile}'). The person can see and use it too.\n{page}")
 
 
 def tool_close(b: Browser, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -581,17 +674,24 @@ def tool_close(b: Browser, args: Dict[str, Any]) -> Dict[str, Any]:
 def tool_navigate(b: Browser, args: Dict[str, Any]) -> Dict[str, Any]:
     action = args.get("action")
     url = args.get("url")
+    force = bool(args.get("force"))
     if url:
         if "://" not in url and not url.startswith(("about:", "file:", "data:")):
             url = "https://" + url
         b.check_url_allowed(url)
+        b.refuse_if_blocked(url, force)
+        b.pace()
         b.cmd("POST", "/url", {"url": url}, timeout=90)
     elif action in ("back", "forward", "refresh"):
+        if action == "refresh":
+            b.refuse_if_blocked(b.cmd("GET", "/url"), force)
+        b.pace()
         b.cmd("POST", f"/{action}", timeout=90)
     else:
         raise ToolError("Give url, or action: back, forward or refresh.")
     b.refs = {}
-    return _text(f"Now at: {_page_line(b)}")
+    block = b.check_block()  # first: it may wait out a "Just a moment..." page
+    return _text(f"Now at: {_page_line(b)}{block}")
 
 
 def tool_snapshot(b: Browser, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -621,6 +721,7 @@ def tool_click(b: Browser, args: Dict[str, Any]) -> Dict[str, Any]:
             fallback = f" (WebDriver click failed: {str(exc).split('.')[0]}; used a JavaScript click instead)"
 
     before = set(b.cmd("GET", "/window/handles"))
+    url_before = b.cmd("GET", "/url")
     dialogs = b.guarded(click, bool(args.get("accept_dialogs")), args.get("prompt_text"))
     time.sleep(0.3)
     # A link with target=_blank opens a new tab in front, while WebDriver stays on
@@ -632,7 +733,13 @@ def tool_click(b: Browser, args: Dict[str, Any]) -> Dict[str, Any]:
         b.cmd("POST", "/window", {"handle": new_tabs[-1]})
         b.refs = {}
         followed = " It opened a new tab; now working in that tab (browser_tabs to go back)."
-    return _text(f"Clicked{fallback}.{dialogs}{followed} Now at: {_page_line(b)}")
+    block = ""
+    try:
+        if new_tabs or b.cmd("GET", "/url") != url_before:
+            block = b.check_block()
+    except ToolError:
+        pass
+    return _text(f"Clicked{fallback}.{dialogs}{followed} Now at: {_page_line(b)}{block}")
 
 
 def tool_type(b: Browser, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -779,6 +886,8 @@ TARGET_PROPS = {
     "ref": {"type": "integer", "description": "Element number from the latest browser_snapshot."},
     "selector": {"type": "string", "description": "CSS selector, used when no ref is given."},
 }
+FORCE_DESC = ("Load a site even though it blocked this browser in the last 15 minutes. Only after the "
+              "person has passed its check in the window or asked you to try again.")
 DIALOG_PROPS = {
     "accept_dialogs": {"type": "boolean", "description": "Answer OK to confirm()/prompt() dialogs this "
                        "action opens. Default false: they are answered Cancel and reported."},
@@ -789,7 +898,7 @@ TOOLS = [
     ("browser_open", tool_open,
      "Open the shared Ladybird browser window (or reuse the one already open) that the person and "
      "you both use, optionally loading a URL. Other browser tools open it too if needed.",
-     {"url": {"type": "string"}}, []),
+     {"url": {"type": "string"}, "force": {"type": "boolean", "description": FORCE_DESC}}, []),
     ("browser_close", tool_close,
      "Close the shared browser window and stop its WebDriver server. Logins stay in the profile.", {}, []),
     ("browser_status", tool_status,
@@ -797,7 +906,8 @@ TOOLS = [
     ("browser_navigate", tool_navigate,
      "Open a URL in the shared Ladybird window, or go back, forward or refresh.",
      {"url": {"type": "string"},
-      "action": {"type": "string", "enum": ["back", "forward", "refresh"]}}, []),
+      "action": {"type": "string", "enum": ["back", "forward", "refresh"]},
+      "force": {"type": "boolean", "description": FORCE_DESC}}, []),
     ("browser_snapshot", tool_snapshot,
      "List the page's headings and the elements you can act on, each actionable one numbered "
      "[n] for browser_click / browser_type. Cheaper than a screenshot; take a new one after the page changes.",
@@ -889,7 +999,10 @@ def handle(b: Browser, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                                 "browser_open starts or reuses it; it stays open for the person and other "
                                 "agents until browser_close. Use browser_snapshot to get numbered elements, "
                                 "then click/type by ref; screenshots only when layout matters. If a page "
-                                "needs a login or captcha, ask the person to do it in the window. Ask before "
+                                "needs a login or captcha, ask the person to do it in the window; never try "
+                                "to solve captchas or get around bot checks yourself. When a tool warns that "
+                                "a site blocked the browser, don't retry it: ask the person, or for "
+                                "read-only tasks use a plain web fetch or another source. Ask before "
                                 "submitting anything that sends, buys, deletes or posts."}
     if method == "ping":
         return {}

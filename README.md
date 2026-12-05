@@ -64,7 +64,7 @@ The driver's output goes to `~/.local/state/ladybird/driver.log`.
 | `browser_open` { url? } | Open the shared window, or reuse it; optionally load a URL |
 | `browser_close` | Close the window and stop the driver |
 | `browser_status` | Is it open, and what page is it on (never opens it) |
-| `browser_navigate` { url \| action: back/forward/refresh } | Go somewhere |
+| `browser_navigate` { url \| action: back/forward/refresh, force? } | Go somewhere |
 | `browser_snapshot` { max_items?, viewport_only? } | Headings and actionable elements as text, numbered `[n]` |
 | `browser_click` { ref \| selector, accept_dialogs?, prompt_text? } | Click |
 | `browser_type` { ref \| selector, text, clear?, submit?, … } | Type into a field |
@@ -94,6 +94,30 @@ are real dialogs; read and answer them with `browser_dialog`.
 A page that kept its own reference to `window.confirm` from before the command bypasses
 this and can still hang the driver. If a tool says the browser did not answer in time,
 answer the dialog in the window yourself, or `browser_close` and `browser_open`.
+
+## Sites that block automated browsers
+
+Many sites put up bot walls ("Access is temporarily restricted", Cloudflare's "Just a
+moment...", captchas). The server doesn't try to hide that the browser is automated;
+it helps agents back off and hand over to the person instead:
+
+- **Detection.** After a page load, or a click that changes the page or opens a tab,
+  the server looks for block pages, browser checks and challenges, and adds a warning
+  to the tool's reply. A "Just a moment..." check gets up to 10 seconds to pass by itself
+  first. A captcha embedded in an ordinary page (e.g. a contact form) gets a note, not
+  a warning.
+- **Backing off.** A site that blocked the browser is remembered for 15 minutes, in the
+  shared state, so the block covers every agent. Loading or refreshing it is refused
+  unless the call passes `force: true`, which is meant for after the person has passed
+  the check in the window. A clean load of the site clears the record.
+- **Pacing.** Page loads started by agents are at least 2 seconds apart.
+- **Fallbacks.** The server's instructions tell agents never to solve captchas or work
+  around bot checks themselves, and for read-only tasks to use a plain web fetch or
+  another source when a site blocks the browser.
+
+Some sites block Ladybird itself, with or without WebDriver: those are engine
+fingerprint issues, tracked upstream in
+[#12720](https://github.com/LadybirdBrowser/ladybird/issues/12720).
 
 ## Security
 

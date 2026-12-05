@@ -26,3 +26,6 @@ any leftover driver by its process group, and delete the test profile afterwards
   answers, and the session then hangs. `browser_screenshot` calls
   `Browser.bring_to_front` first, and `browser_click` follows tabs it opens. Test this
   with a headed browser: headless mode has no background tabs and doesn't show it.
+- Block detection (`BLOCK_CHECK_JS`) matches phrases only on short pages, so articles
+  about captchas aren't taken for block pages. Test it with local fixture pages, not
+  by loading real sites that block bots: repeated hits extend their blocks.
