@@ -73,12 +73,29 @@ The driver's output goes to `~/.local/state/ladybird/driver.log`.
 | `browser_read_text` { ref? \| selector?, max_chars? } | Visible text |
 | `browser_screenshot` { ref? \| selector? } | PNG of the page area or one element |
 | `browser_wait_for` { text?, selector?, timeout_ms? } | Wait for content to appear |
+| `browser_frame` { action: enter/exit/top, ref \| selector \| index } | Work inside an `<iframe>` |
+| `browser_mouse` { action: hover/double_click/right_click/drag, ref \| selector, to_ref \| to_selector, … } | Mouse beyond a plain click |
+| `browser_select` { ref \| selector, options, by_value? } | Choose `<select>` option(s) by text or value |
+| `browser_upload` { ref? \| selector?, paths } | Attach local files to a file input |
 | `browser_tabs` { action: list/new/switch/close, … } | Tabs |
 | `browser_dialog` { action: read/accept/dismiss, prompt_text? } | Answer a dialog the page opened |
 | `browser_execute` { script, args? } | Run JavaScript in the page |
 
 A snapshot line looks like `[7] button "Go"` or `[3] textbox "Search" value="hi"`; pass
-`ref: 7` to click it. Refs reset with each snapshot and after navigation.
+`ref: 7` to click it. Refs reset with each snapshot and after navigation. Dropdowns list
+their options, and iframes show up as `frame` entries.
+
+**Frames.** Content inside an `<iframe>` (embedded logins, payment fields, many widgets)
+is invisible to the other tools until `browser_frame` enters it; they then act inside
+it, and replies say which frame you're in. Navigation and tab switches return to the
+top-level page. The frame is WebDriver session state, so it is shared: when one agent
+is inside a frame, so is any other agent using the window.
+
+**Double-click.** Ladybird's WebDriver delivers the two clicks but no `dblclick` event,
+so `browser_mouse` sends that event from the page.
+
+**Uploads** go to the site only when the form is submitted. The server's instructions tell
+agents to upload only files the person named.
 
 ## Dialogs
 

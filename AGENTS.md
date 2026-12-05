@@ -29,3 +29,8 @@ any leftover driver by its process group, and delete the test profile afterwards
 - Block detection (`BLOCK_CHECK_JS`) matches phrases only on short pages, so articles
   about captchas aren't taken for block pages. Test it with local fixture pages, not
   by loading real sites that block bots: repeated hits extend their blocks.
+- Switching tabs (including `bring_to_front`) puts WebDriver back on the top-level
+  page; `bring_to_front` re-enters `Browser.frames` afterwards. Reset frames with
+  `Browser.at_top()` whenever WebDriver itself does (navigation, tab switches).
+- Ladybird 2026.49.1's driver: no `dblclick` from pointer actions (and no clicks at all
+  without a pause between them), no Is Element Displayed, no Print Page.

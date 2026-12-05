@@ -63,7 +63,7 @@ const SEL = 'a[href],button,input:not([type=hidden]),select,textarea,summary,' +
   '[role=button],[role=link],[role=tab],[role=menuitem],[role=menuitemcheckbox],' +
   '[role=checkbox],[role=radio],[role=switch],[role=option],[role=combobox],' +
   '[role=textbox],[role=searchbox],[role=slider],[contenteditable=""],' +
-  '[contenteditable=true],[tabindex]:not([tabindex="-1"]),' +
+  '[contenteditable=true],[tabindex]:not([tabindex="-1"]),iframe,frame,' +
   'h1,h2,h3,h4,h5,h6,[role=heading],[role=dialog],[role=alertdialog],[role=alert]';
 const found = [];
 const seen = new Set();
@@ -94,6 +94,7 @@ function nameOf(el) {
   if (!n) n = el.getAttribute('title') || el.getAttribute('alt') || '';
   if (!n) { const i = el.querySelector && el.querySelector('img[alt]'); if (i) n = i.getAttribute('alt'); }
   if (!n && el.tagName === 'INPUT' && /^(submit|button|reset)$/.test(el.type)) n = el.value;
+  if (!n && /^I?FRAME$/.test(el.tagName)) n = el.getAttribute('name') || el.getAttribute('src') || '';
   return cut(clean(n), 90);
 }
 function roleOf(el) {
@@ -102,12 +103,14 @@ function roleOf(el) {
   const t = el.tagName.toLowerCase();
   if (t === 'a') return 'link';
   if (t === 'button' || t === 'summary') return 'button';
-  if (t === 'select') return 'select';
+  if (t === 'select') return el.multiple ? 'select:multiple' : 'select';
+  if (t === 'iframe' || t === 'frame') return 'frame';
   if (t === 'textarea') return 'textbox';
   if (t === 'input') {
     const ty = (el.type || 'text').toLowerCase();
     if (ty === 'checkbox' || ty === 'radio') return ty;
     if (/^(submit|button|reset|image)$/.test(ty)) return 'button';
+    if (ty === 'file') return 'file';
     return ty === 'text' ? 'textbox' : 'textbox:' + ty;
   }
   if (el.isContentEditable) return 'editable';
@@ -149,7 +152,12 @@ for (const el of found) {
   if (/^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)) {
     if (el.type === 'checkbox' || el.type === 'radio') line += el.checked ? ' [checked]' : ' [unchecked]';
     else if (el.type === 'password') line += el.value ? ' value=<hidden>' : ' value=""';
-    else if (el.tagName === 'SELECT') line += ' value="' + cut(clean(el.selectedOptions[0] ? el.selectedOptions[0].text : ''), 60) + '"';
+    else if (el.tagName === 'SELECT') {
+      line += ' value="' + cut([...el.selectedOptions].map(o => clean(o.text)).join(', '), 60) + '"';
+      const opts = [...el.options].map(o => clean(o.text));
+      line += ' options: ' + cut(opts.slice(0, 12).join(' | '), 200) + (opts.length > 12 ? ' | … (' + opts.length + ' in all)' : '');
+    }
+    else if (el.type === 'file') line += ' files="' + cut([...(el.files || [])].map(f => f.name).join(', '), 60) + '"';
     else line += ' value="' + cut(el.value || '', 60) + '"';
   }
   const ac = el.getAttribute('aria-checked'), ae = el.getAttribute('aria-expanded'), as = el.getAttribute('aria-selected');
@@ -264,6 +272,8 @@ class Browser:
         self.driver_command = opts.driver_command
         self.session_id: Optional[str] = None
         self.refs: Dict[int, str] = {}
+        # Frames entered with browser_frame, outermost first: (element id, label).
+        self.frames: List[Any] = []
         runtime = os.getenv("XDG_RUNTIME_DIR") or f"/tmp/ladybird-mcp-{os.getuid()}"
         self.state_dir = opts.state_dir or os.path.join(runtime, "ladybird-mcp")
         if self.attach_url:
@@ -390,7 +400,7 @@ class Browser:
                 raise ToolError(f"ladybird-driver exited with status {proc.returncode}. See {self.log_path}.")
             if self._reachable(base):
                 self.base = base
-                self.session_id, self.refs = None, {}
+                self.session_id, self.refs, self.frames = None, {}, []
                 self._write_state(port=port, pgid=proc.pid, session_id=None, profile=self.profile)
                 return
             time.sleep(0.25)
@@ -454,7 +464,7 @@ class Browser:
         for candidate in (self.session_id, self._read_state().get("session_id")):
             if candidate and self._alive(candidate):
                 if candidate != self.session_id:
-                    self.session_id, self.refs = candidate, {}
+                    self.session_id, self.refs, self.frames = candidate, {}, []
                 return candidate
         if not launch:
             raise ToolError("The shared browser window was closed. Use browser_open.")
@@ -468,7 +478,7 @@ class Browser:
             hint = ("Another program holds this driver's only session; close it or restart the driver."
                     if self.attach_url else "Try browser_close, then browser_open.")
             raise ToolError(f"Could not open the browser window ({exc}). {hint}")
-        self.session_id, self.refs = value["sessionId"], {}
+        self.session_id, self.refs, self.frames = value["sessionId"], {}, []
         self._write_state(session_id=self.session_id)
         return self.session_id
 
@@ -483,7 +493,7 @@ class Browser:
                 self._http("DELETE", f"/session/{sid}", timeout=15)
             except ToolError:
                 pass
-        self.session_id, self.refs = None, {}
+        self.session_id, self.refs, self.frames = None, {}, []
         if self.attach_url:
             self._clear_state()
             return "Closed the browser window. The driver you started is still running."
@@ -604,6 +614,22 @@ class Browser:
         first brings it to the front."""
         current = self.cmd("GET", "/window")
         self.cmd("POST", "/window", {"handle": current})
+        # Switching tabs returns WebDriver to the top-level page; go back into the
+        # frames the agent had entered.
+        try:
+            for frame_id, _ in self.frames:
+                self.cmd("POST", "/frame", {"id": {ELEMENT_KEY: frame_id}})
+        except ToolError:
+            self.frames = []
+
+    def at_top(self) -> None:
+        """Navigation and tab switches put WebDriver back on the top-level page."""
+        self.frames, self.refs = [], {}
+
+    def frame_note(self) -> str:
+        if not self.frames:
+            return ""
+        return "\nInside frame: " + " > ".join(label for _, label in self.frames) + " (browser_frame to leave)"
 
     # Element targets
     def element(self, args: Dict[str, Any]) -> str:
@@ -633,7 +659,7 @@ def _text(text: str) -> Dict[str, Any]:
 
 def _page_line(b: Browser) -> str:
     try:
-        return f"{b.cmd('GET', '/title')} — {b.cmd('GET', '/url')}"
+        return f"{b.cmd('GET', '/title')} — {b.cmd('GET', '/url')}{b.frame_note()}"
     except ToolError as exc:
         if "unexpected alert open" not in str(exc):
             raise
@@ -689,7 +715,7 @@ def tool_navigate(b: Browser, args: Dict[str, Any]) -> Dict[str, Any]:
         b.cmd("POST", f"/{action}", timeout=90)
     else:
         raise ToolError("Give url, or action: back, forward or refresh.")
-    b.refs = {}
+    b.at_top()
     block = b.check_block()  # first: it may wait out a "Just a moment..." page
     return _text(f"Now at: {_page_line(b)}{block}")
 
@@ -702,6 +728,8 @@ def tool_snapshot(b: Browser, args: Dict[str, Any]) -> Dict[str, Any]:
     head = [f"{value['title']} — {value['url']}",
             f"scroll {s['y']}/{max(s['height'] - s['viewport'], 0)}px, viewport {s['viewport']}px", ""]
     tail = [f"... more than {max_items} elements; raise max_items or use viewport_only."] if value["truncated"] else []
+    if b.frames:
+        head.insert(1, b.frame_note().strip())
     return _text("\n".join(head + value["lines"] + tail))
 
 
@@ -731,7 +759,7 @@ def tool_click(b: Browser, args: Dict[str, Any]) -> Dict[str, Any]:
     followed = ""
     if new_tabs:
         b.cmd("POST", "/window", {"handle": new_tabs[-1]})
-        b.refs = {}
+        b.at_top()
         followed = " It opened a new tab; now working in that tab (browser_tabs to go back)."
     block = ""
     try:
@@ -852,7 +880,8 @@ def tool_tabs(b: Browser, args: Dict[str, Any]) -> Dict[str, Any]:
             b.cmd("POST", "/window", {"handle": remaining[0]})
     elif action != "list":
         raise ToolError("action must be list, new, switch or close.")
-    b.refs = {}
+    if action != "list":
+        b.at_top()
     current = b.cmd("GET", "/window")
     handles = b.cmd("GET", "/window/handles")
     lines = [f"{'*' if h == current else ' '} {h}" for h in handles]
@@ -880,6 +909,194 @@ def tool_dialog(b: Browser, args: Dict[str, Any]) -> Dict[str, Any]:
 def tool_execute(b: Browser, args: Dict[str, Any]) -> Dict[str, Any]:
     value = b.execute(str(args.get("script", "")), args.get("args") or [])
     return _text(json.dumps(value, indent=1, ensure_ascii=False)[:50000])
+
+
+FRAME_LABEL_JS = r"""
+const f = arguments[0];
+if (!f || !/^I?FRAME$/.test(f.tagName)) return null;
+return f.getAttribute('title') || f.getAttribute('name') || f.id || f.getAttribute('src') || 'frame';
+"""
+
+FRAME_BY_INDEX_JS = "return document.querySelectorAll('iframe, frame')[arguments[0]] || null;"
+
+
+def tool_frame(b: Browser, args: Dict[str, Any]) -> Dict[str, Any]:
+    action = args.get("action", "enter")
+    if action == "enter":
+        if args.get("index") is not None and args.get("ref") is None and not args.get("selector"):
+            found = b.execute(FRAME_BY_INDEX_JS, [int(args["index"])])
+            if not found:
+                raise ToolError(f"There is no frame number {args['index']} on this page.")
+            el = found[ELEMENT_KEY]
+        else:
+            el = b.element(args)
+        label = b.execute(FRAME_LABEL_JS, [{ELEMENT_KEY: el}])
+        if label is None:
+            raise ToolError("That element is not an <iframe> or <frame>.")
+        b.cmd("POST", "/frame", {"id": {ELEMENT_KEY: el}})
+        b.frames.append((el, str(label)[:80]))
+        b.refs = {}
+    elif action == "exit":
+        if not b.frames:
+            return _text("Already on the top-level page.")
+        b.cmd("POST", "/frame/parent")
+        b.frames.pop()
+        b.refs = {}
+    elif action == "top":
+        b.cmd("POST", "/frame", {"id": None})
+        b.at_top()
+    else:
+        raise ToolError("action must be enter, exit or top.")
+    where = b.execute("return [document.title, location.href];")
+    place = b.frame_note().strip() or "On the top-level page."
+    return _text(f"{place}\nDocument: {where[0]} — {where[1]}\nRun browser_snapshot to see its elements.")
+
+
+DBLCLICK_JS = r"""
+const el = arguments[0], r = el.getBoundingClientRect();
+el.dispatchEvent(new MouseEvent('dblclick', {bubbles: true, cancelable: true, composed: true, view: window,
+  detail: 2, button: 0, buttons: 0, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2}));
+"""
+
+
+def tool_mouse(b: Browser, args: Dict[str, Any]) -> Dict[str, Any]:
+    action = args.get("action")
+    if action not in ("hover", "double_click", "right_click", "drag"):
+        raise ToolError("action must be hover, double_click, right_click or drag.")
+    el = b.element(args)
+    # Pointer actions need the element on screen.
+    b.execute("arguments[0].scrollIntoView({block: 'center', inline: 'center'});", [{ELEMENT_KEY: el}])
+    origin = {ELEMENT_KEY: el}
+    move = {"type": "pointerMove", "origin": origin, "x": 0, "y": 0}
+    note = ""
+    if action == "hover":
+        steps = [move]
+    elif action == "right_click":
+        steps = [move, {"type": "pointerDown", "button": 2}, {"type": "pointerUp", "button": 2}]
+    elif action == "double_click":
+        # Ladybird 2026.49.1 delivers the two clicks but never a dblclick event
+        # (and without a pause between them, not even the clicks).
+        steps = [move, {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0},
+                 {"type": "pause", "duration": 50},
+                 {"type": "pointerDown", "button": 0}, {"type": "pointerUp", "button": 0}]
+    else:
+        to = {"ref": args.get("to_ref"), "selector": args.get("to_selector")}
+        if to["ref"] is None and not to["selector"]:
+            raise ToolError("drag needs to_ref or to_selector for where to drop.")
+        target = b.element(to)
+        steps = [move, {"type": "pointerDown", "button": 0},
+                 {"type": "pointerMove", "origin": "pointer", "x": 5, "y": 5, "duration": 50},
+                 {"type": "pointerMove", "origin": {ELEMENT_KEY: target}, "x": 0, "y": 0, "duration": 300},
+                 {"type": "pointerUp", "button": 0}]
+
+    def perform() -> None:
+        try:
+            b.cmd("POST", "/actions", {"actions": [{"type": "pointer", "id": "mouse",
+                  "parameters": {"pointerType": "mouse"}, "actions": steps}]}, timeout=45)
+        except ToolError as exc:
+            if "move target out of bounds" in str(exc):
+                raise ToolError("The drop target is off screen. Scroll so both elements are visible "
+                                "(or make the window bigger), then try again.")
+            raise
+        finally:
+            if action != "hover":
+                try:
+                    b.cmd("DELETE", "/actions")
+                except ToolError:
+                    pass
+        if action == "double_click":
+            b.execute(DBLCLICK_JS, [origin])
+
+    dialogs = b.guarded(perform, bool(args.get("accept_dialogs")), args.get("prompt_text"))
+    if action == "double_click":
+        note = " (the dblclick event is sent from the page, as Ladybird's WebDriver doesn't generate one)"
+    time.sleep(0.3)
+    done = {"hover": "Hovering over", "right_click": "Right-clicked", "double_click": "Double-clicked",
+            "drag": "Dragged"}[action]
+    return _text(f"{done} the element{note}.{dialogs} Now at: {_page_line(b)}")
+
+
+SELECT_JS = r"""
+const sel = arguments[0], wanted = arguments[1], byValue = arguments[2];
+if (sel.tagName !== 'SELECT')
+  return {error: 'That is not a <select>. For a custom dropdown, click it, run browser_snapshot and click the option.'};
+if (sel.disabled) return {error: 'That dropdown is disabled.'};
+const opts = [...sel.options];
+const norm = s => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+const picks = [], missing = [];
+for (const w of wanted) {
+  const o = byValue ? opts.find(o => o.value === w)
+                    : (opts.find(o => norm(o.text) === norm(w)) || opts.find(o => norm(o.text).includes(norm(w))));
+  if (o) picks.push(o); else missing.push(w);
+}
+if (missing.length)
+  return {error: 'No option ' + missing.map(m => JSON.stringify(m)).join(', ') + '. Options: ' +
+          opts.map(o => o.text.trim() + (byValue ? ' (' + o.value + ')' : '')).join(' | ')};
+if (!sel.multiple && picks.length !== 1) return {error: 'This dropdown takes exactly one option.'};
+if (picks.some(o => o.disabled)) return {error: 'That option is disabled.'};
+const toggle = sel.multiple ? opts.filter(o => o.selected !== picks.includes(o)) : picks.filter(o => !o.selected);
+return {toggle};
+"""
+
+
+def tool_select(b: Browser, args: Dict[str, Any]) -> Dict[str, Any]:
+    el = b.element(args)
+    wanted = args.get("options")
+    if isinstance(wanted, str):
+        wanted = [wanted]
+    if not wanted:
+        raise ToolError("Give options: the option text(s) to choose (or values, with by_value: true).")
+    result = b.execute(SELECT_JS, [{ELEMENT_KEY: el}, [str(w) for w in wanted], bool(args.get("by_value"))])
+    if result.get("error"):
+        raise ToolError(result["error"])
+
+    def choose() -> None:
+        for option in result["toggle"]:
+            b.cmd("POST", f"/element/{option[ELEMENT_KEY]}/click", timeout=45)
+
+    dialogs = b.guarded(choose, bool(args.get("accept_dialogs")), args.get("prompt_text"))
+    chosen = b.execute("return [...arguments[0].selectedOptions].map(o => o.text.trim());", [{ELEMENT_KEY: el}])
+    return _text(f"Selected: {', '.join(chosen) or '(nothing)'}.{dialogs}")
+
+
+FILE_INPUT_JS = r"""
+const el = arguments[0];
+if (el) return el.tagName === 'INPUT' && el.type === 'file' ? {ok: true, multiple: el.multiple} : {ok: false};
+const all = [...document.querySelectorAll('input[type=file]')];
+return {count: all.length, first: all[0] || null};
+"""
+
+
+def tool_upload(b: Browser, args: Dict[str, Any]) -> Dict[str, Any]:
+    paths = args.get("paths")
+    if isinstance(paths, str):
+        paths = [paths]
+    if not paths:
+        raise ToolError("Give paths: the local file(s) to upload.")
+    files = []
+    for raw in paths:
+        path = os.path.abspath(os.path.expanduser(str(raw)))
+        if not os.path.isfile(path):
+            raise ToolError(f"No such file: {path}")
+        files.append(path)
+    if args.get("ref") is not None or args.get("selector"):
+        el = b.element(args)
+        info = b.execute(FILE_INPUT_JS, [{ELEMENT_KEY: el}])
+        if not info.get("ok"):
+            raise ToolError("That element is not a file input. File inputs are often hidden behind an "
+                            "\"Upload\" button; use selector 'input[type=file]' instead.")
+    else:
+        info = b.execute(FILE_INPUT_JS, [None])
+        if info["count"] != 1:
+            raise ToolError(f"This page has {info['count']} file inputs; say which with ref or selector.")
+        el = info["first"][ELEMENT_KEY]
+        info = b.execute(FILE_INPUT_JS, [{ELEMENT_KEY: el}])
+    if len(files) > 1 and not info.get("multiple"):
+        raise ToolError("This file input takes a single file.")
+    b.cmd("POST", f"/element/{el}/value", {"text": "\n".join(files)}, timeout=60)
+    names = b.execute("return [...arguments[0].files].map(f => f.name + ' (' + f.size + ' bytes)');",
+                      [{ELEMENT_KEY: el}])
+    return _text(f"Attached: {', '.join(names)}. Nothing is sent until the form is submitted.")
 
 
 TARGET_PROPS = {
@@ -932,6 +1149,31 @@ TOOLS = [
      "Wait until text appears on the page and/or a CSS selector matches.",
      {"text": {"type": "string"}, "selector": {"type": "string"},
       "timeout_ms": {"type": "integer", "description": "Default 10000."}}, []),
+    ("browser_frame", tool_frame,
+     "Work inside an <iframe> (embedded logins, payment fields, widgets): enter one (by ref from "
+     "browser_snapshot, where frames are listed as 'frame', by selector, or by index), exit to the "
+     "parent, or go back to the top. Other tools then act inside that frame.",
+     {**TARGET_PROPS, "action": {"type": "string", "enum": ["enter", "exit", "top"]},
+      "index": {"type": "integer", "description": "Frame number on the page, from 0, instead of ref."}}, []),
+    ("browser_mouse", tool_mouse,
+     "Hover (menus, tooltips), double-click, right-click, or drag an element onto another.",
+     {**TARGET_PROPS, **DIALOG_PROPS,
+      "action": {"type": "string", "enum": ["hover", "double_click", "right_click", "drag"]},
+      "to_ref": {"type": "integer", "description": "For drag: ref of the drop target."},
+      "to_selector": {"type": "string", "description": "For drag: CSS selector of the drop target."}},
+     ["action"]),
+    ("browser_select", tool_select,
+     "Choose option(s) in a <select> dropdown by their text (or value). For a multiple select, "
+     "the options given become the whole selection.",
+     {**TARGET_PROPS, **DIALOG_PROPS,
+      "options": {"type": "array", "items": {"type": "string"}},
+      "by_value": {"type": "boolean", "description": "Match option values instead of their text."}},
+     ["options"]),
+    ("browser_upload", tool_upload,
+     "Attach local file(s) to a file input. Only upload files the person named for this; a site "
+     "receives them when the form is submitted. Without ref/selector, uses the page's only file input.",
+     {**TARGET_PROPS, "paths": {"type": "array", "items": {"type": "string"},
+                                "description": "Absolute paths (or ~/...)."}}, ["paths"]),
     ("browser_tabs", tool_tabs, "List, open, switch or close tabs of the shared window.",
      {"action": {"type": "string", "enum": ["list", "new", "switch", "close"]},
       "handle": {"type": "string", "description": "Tab handle for switch."},
@@ -998,7 +1240,8 @@ def handle(b: Browser, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 "instructions": "Drives one Ladybird window that the person sees and uses with you. "
                                 "browser_open starts or reuses it; it stays open for the person and other "
                                 "agents until browser_close. Use browser_snapshot to get numbered elements, "
-                                "then click/type by ref; screenshots only when layout matters. If a page "
+                                "then click/type by ref; screenshots only when layout matters. Content inside an "
+                                "iframe needs browser_frame first. Upload only files the person named. If a page "
                                 "needs a login or captcha, ask the person to do it in the window; never try "
                                 "to solve captchas or get around bot checks yourself. When a tool warns that "
                                 "a site blocked the browser, don't retry it: ask the person, or for "
