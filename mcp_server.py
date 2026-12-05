@@ -507,7 +507,8 @@ class Browser:
         """Shows WebDriver's current tab. In a real window Ladybird 2026.49.1 never
         answers a screenshot of a tab that is in the background (e.g. after the
         person or a target=_blank link opened another tab), and every later
-        command then hangs; switching to the tab first brings it to the front."""
+        command then hangs (LadybirdBrowser/ladybird#17109); switching to the tab
+        first brings it to the front."""
         current = self.cmd("GET", "/window")
         self.cmd("POST", "/window", {"handle": current})
 
